@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime
 import fnmatch
+import gettext
 import logging
 import optparse
 import os
@@ -1021,6 +1022,20 @@ def _is_translated(message) -> bool:
     return bool(message.string)
 
 
+def _plural_rules_match(rules: Iterable[tuple[int, str]]) -> bool:
+    signatures = set()
+    for count, expression in rules:
+        try:
+            code = gettext.c2py(expression).__code__
+        except ValueError:
+            return False
+        # Ignore source locations, which differ for redundant parentheses or spaces.
+        signatures.add((count, code.co_code, code.co_consts, code.co_names))
+        if len(signatures) > 1:
+            return False
+    return True
+
+
 class ConcatenateCatalog(CommandMixin):
     description = 'concatenates the specified PO files into single one'
     user_options = [
@@ -1123,7 +1138,9 @@ class ConcatenateCatalog(CommandMixin):
             # If charsets disagree, use UTF-8 as a common denominator.
             catalog.charset = 'utf-8'
 
+        plural_sources: dict[tuple[int, str], tuple[str, str]] = {}
         for path, template in templates:
+            plural_rule = (template.num_plurals, template.plural_expr)
             for message in template:
                 if not message.id:
                     continue
@@ -1138,6 +1155,8 @@ class ConcatenateCatalog(CommandMixin):
 
                 current = catalog.get(message.id, message.context)
                 was_translated = current is not None and _is_translated(current)
+                if message.pluralizable and translated and (not self.use_first or not was_translated):
+                    plural_sources.setdefault(plural_rule, (path, template.plural_forms))
                 was_fuzzy = current is not None and current.fuzzy
                 was_singular = current is not None and not current.pluralizable
                 previous_string = current.string if current is not None else None
@@ -1171,6 +1190,15 @@ class ConcatenateCatalog(CommandMixin):
                     catalog.add_conflict(message, filename, template.project, template.version)
                     stored.flags.add('fuzzy')
 
+        # A PO file has one plural rule for all translated entries.
+        if len(plural_sources) > 1 and not _plural_rules_match(plural_sources):
+            sources = ', '.join(f'{path} ({rule})' for path, rule in plural_sources.values())
+            self.log.error('Cannot concatenate catalogs with incompatible Plural-Forms: %s', sources)
+            return 1
+        if plural_sources:
+            _, rule = next(iter(plural_sources.values()))
+            if catalog.plural_forms != rule:
+                catalog.mime_headers = [('Plural-Forms', rule)]
 
         output_file = self.output_file
         if not output_file or output_file == '-':

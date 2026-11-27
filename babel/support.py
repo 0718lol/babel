@@ -449,6 +449,13 @@ class NullTranslations(gettext.NullTranslations):
         self.domain = self.DEFAULT_DOMAIN
         self._domains: dict[str, NullTranslations] = {}
 
+    def _lookup_plural(self, message: str, num: int) -> str | None:
+        return self._catalog.get((message, self.plural(num)))
+
+    def _lookup_message(self, message: str) -> str | None:
+        translation = self._catalog.get(message)
+        return self._lookup_plural(message, 1) if translation is None else translation
+
     def dgettext(self, domain: str, message: str) -> str:
         """Like ``gettext()``, but look the message up in the specified
         domain.
@@ -521,11 +528,8 @@ class NullTranslations(gettext.NullTranslations):
         method. Otherwise, the `message` id is returned.
         """
         ctxt_msg_id = self.CONTEXT_ENCODING % (context, message)
-        missing = object()
-        tmsg = self._catalog.get(ctxt_msg_id, missing)
-        if tmsg is missing:
-            tmsg = self._catalog.get((ctxt_msg_id, self.plural(1)), missing)
-        if tmsg is not missing:
+        tmsg = self._lookup_message(ctxt_msg_id)
+        if tmsg is not None:
             return tmsg
         if self._fallback:
             return self._fallback.pgettext(context, message)
@@ -559,16 +563,12 @@ class NullTranslations(gettext.NullTranslations):
         returned, and ``plural`` is returned in all other cases.
         """
         ctxt_msg_id = self.CONTEXT_ENCODING % (context, singular)
-        try:
-            tmsg = self._catalog[(ctxt_msg_id, self.plural(num))]
+        tmsg = self._lookup_plural(ctxt_msg_id, num)
+        if tmsg is not None:
             return tmsg
-        except KeyError:
-            if self._fallback:
-                return self._fallback.npgettext(context, singular, plural, num)
-            if num == 1:
-                return singular
-            else:
-                return plural
+        if self._fallback:
+            return self._fallback.npgettext(context, singular, plural, num)
+        return singular if num == 1 else plural
 
     def lnpgettext(self, context: str, singular: str, plural: str, num: int) -> str | bytes:
         """Equivalent to ``npgettext()``, but the translation is returned in the
@@ -583,17 +583,13 @@ class NullTranslations(gettext.NullTranslations):
             stacklevel=2,
         )
         ctxt_msg_id = self.CONTEXT_ENCODING % (context, singular)
-        try:
-            tmsg = self._catalog[(ctxt_msg_id, self.plural(num))]
+        tmsg = self._lookup_plural(ctxt_msg_id, num)
+        if tmsg is not None:
             encoding = getattr(self, "_output_charset", None) or locale.getpreferredencoding()
             return tmsg.encode(encoding)
-        except KeyError:
-            if self._fallback:
-                return self._fallback.lnpgettext(context, singular, plural, num)
-            if num == 1:
-                return singular
-            else:
-                return plural
+        if self._fallback:
+            return self._fallback.lnpgettext(context, singular, plural, num)
+        return singular if num == 1 else plural
 
     def upgettext(self, context: str, message: str) -> str:
         """Look up the `context` and `message` id in the catalog and return the
@@ -624,13 +620,12 @@ class NullTranslations(gettext.NullTranslations):
         returned, and `plural` is returned in all other cases.
         """
         ctxt_message_id = self.CONTEXT_ENCODING % (context, singular)
-        try:
-            tmsg = self._catalog[(ctxt_message_id, self.plural(num))]
-        except KeyError:
-            if self._fallback:
-                return self._fallback.unpgettext(context, singular, plural, num)
-            tmsg = str(singular) if num == 1 else str(plural)
-        return tmsg
+        tmsg = self._lookup_plural(ctxt_message_id, num)
+        if tmsg is not None:
+            return tmsg
+        if self._fallback:
+            return self._fallback.unpgettext(context, singular, plural, num)
+        return str(singular) if num == 1 else str(plural)
 
     def dpgettext(self, domain: str, context: str, message: str) -> str | object:
         """Like `pgettext()`, but look the message up in the specified
@@ -704,9 +699,31 @@ class Translations(NullTranslations, gettext.GNUTranslations):
         """
         super().__init__(fp=fp)
         self.domain = domain or self.DEFAULT_DOMAIN
+        self._merged_plurals: list[tuple[Callable[[float | Decimal], int], dict[str, dict[int, str]]]] = []
 
-    ugettext = gettext.GNUTranslations.gettext
-    ungettext = gettext.GNUTranslations.ngettext
+    def _lookup_plural(self, message: str, num: int) -> str | None:
+        for plural, catalog in reversed(self._merged_plurals):
+            forms = catalog.get(message)
+            if forms is not None:
+                translation = forms.get(plural(num))
+                if translation is not None:
+                    return translation
+        return super()._lookup_plural(message, num)
+
+    def gettext(self, message):
+        translation = self._lookup_message(message)
+        if translation is not None:
+            return translation
+        return gettext.NullTranslations.gettext(self, message)
+
+    def ngettext(self, msgid1, msgid2, n):
+        translation = self._lookup_plural(msgid1, n)
+        if translation is not None:
+            return translation
+        return gettext.NullTranslations.ngettext(self, msgid1, msgid2, n)
+
+    ugettext = gettext
+    ungettext = ngettext
 
     @classmethod
     def load(
@@ -765,15 +782,27 @@ class Translations(NullTranslations, gettext.GNUTranslations):
         """Merge the given translations into the catalog.
 
         Message translations in the specified catalog override any messages
-        with the same identifier in the existing catalog.
+        with the same identifier in the existing catalog. Plural lookups
+        use the rule from the catalog that supplied the translation.
 
         :param translations: the `Translations` instance with the messages to
                              merge
         """
         if isinstance(translations, gettext.GNUTranslations):
-            self._catalog.update(translations._catalog)
+            plurals: dict[str, dict[int, str]] = {}
+            for key, translation in translations._catalog.items():
+                if isinstance(key, str):
+                    self._catalog[key] = translation
+                else:
+                    msgid, index = key
+                    plurals.setdefault(msgid, {})[index] = translation
+
+            # Plural indices are only meaningful under the rule that produced them.
+            merged = [(translations.plural, plurals)] if plurals else []
             if isinstance(translations, Translations):
+                merged.extend(translations._merged_plurals)
                 self.files.extend(translations.files)
+            self._merged_plurals.extend(merged)
 
         return self
 

@@ -203,3 +203,35 @@ def test_catalog_merge_files():
     t1.merge(t2)
     assert t1.files == ['pro.mo']
     assert set(t1._catalog.keys()) == {'', 'foo', 'bar'}
+
+
+def test_catalog_merge_keeps_plural_rules_and_precedence():
+    legacy = Catalog(locale='fr')
+    legacy.mime_headers = [('Plural-Forms', 'nplurals=2; plural=(n > 1);')]
+    legacy.add(('ticket', 'tickets'), ('billet', 'billets'))
+    legacy.add(('ticket', 'tickets'), ('place', 'places'), context='booking')
+    legacy.add(('shared', 'shared plural'), ('ancien', 'anciens'))
+
+    current = Catalog(locale='fr')
+    current.add(('shared', 'shared plural'), ('nouveau', 'millions', 'nouveaux'))
+
+    def load(catalog):
+        fp = io.BytesIO()
+        write_mo(fp, catalog)
+        fp.seek(0)
+        return support.Translations(fp)
+
+    legacy_translations = load(legacy)
+    current_translations = load(current)
+
+    merged = support.Translations().merge(legacy_translations).merge(current_translations)
+    # Flask-Babel assigns the last loaded catalog's plural rule after merging.
+    merged.plural = current_translations.plural
+
+    for translations in (merged, support.Translations().merge(merged)):
+        assert translations.ngettext('ticket', 'tickets', 2) == 'billets'
+        assert translations.ungettext('shared', 'shared plural', 2) == 'nouveaux'
+        assert translations.npgettext('booking', 'ticket', 'tickets', 2) == 'places'
+        assert translations.unpgettext('booking', 'ticket', 'tickets', 2) == 'places'
+        assert translations.gettext('ticket') == 'billet'
+        assert translations.pgettext('booking', 'ticket') == 'place'

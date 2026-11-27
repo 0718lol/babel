@@ -432,3 +432,63 @@ def test_header_is_taken_from_an_input_with_a_locale(concat_cmd, tmp_path):
     catalog = run_command(concat_cmd, [template, translated], tmp_path / 'output.po')
     assert (catalog.project, catalog.version) == ('Foobar', '1.0')
     assert catalog['file'].string == ('plik', 'pliki', 'plikow')
+
+
+@pytest.mark.parametrize(
+    'rule',
+    [
+        'nplurals=2; plural=(n > 1);',
+        'nplurals=3; plural=n <= 1 ? 0 : n % 1000000 == 0 ? 2 : 1;',
+    ],
+)
+def test_incompatible_plural_forms_fail_before_writing(tmp_path, caplog, rule):
+    current = write_po_file(
+        tmp_path / 'current.po', [(('alert', 'alerts'), ('alerte', 'millions', 'alertes'))], locale='fr',
+    )
+    legacy = tmp_path / 'legacy.po'
+    catalog = Catalog(locale='fr')
+    catalog.mime_headers = [('Plural-Forms', rule)]
+    catalog.add(('ticket', 'tickets'), ('billet', 'billets', 'millions')[:catalog.num_plurals])
+    with legacy.open('wb') as file:
+        pofile.write_po(file, catalog)
+    output = tmp_path / 'output.po'
+
+    result = frontend.CommandLineInterface().run(
+        ['pybabel', 'concat', '-o', str(output), str(current), str(legacy)],
+    )
+
+    assert result == 1
+    assert not output.exists()
+    assert 'incompatible Plural-Forms' in caplog.text
+    assert 'current.po' in caplog.text
+    assert 'legacy.po' in caplog.text
+
+
+def test_plural_forms_are_taken_from_the_translated_plural_input(concat_cmd, tmp_path):
+    singular = write_po_file(tmp_path / 'singular.po', [('hello', 'bonjour')], locale='fr')
+    plural = tmp_path / 'legacy.po'
+    catalog = Catalog(locale='fr')
+    catalog.mime_headers = [('Plural-Forms', 'nplurals=2; plural=(n > 1);')]
+    catalog.add(('ticket', 'tickets'), ('billet', 'billets'))
+    with plural.open('wb') as file:
+        pofile.write_po(file, catalog)
+
+    output = run_command(concat_cmd, [singular, plural], tmp_path / 'output.po')
+
+    assert output.num_plurals == 2
+    assert output['ticket'].string == ('billet', 'billets')
+
+
+def test_plural_rules_can_differ_in_formatting(concat_cmd, tmp_path):
+    first = write_po_file(tmp_path / 'first.po', [(('file', 'files'), ('Datei', 'Dateien'))], locale='de')
+    second = tmp_path / 'second.po'
+    catalog = Catalog(locale='de')
+    catalog.mime_headers = [('Plural-Forms', 'nplurals=2; plural=n!=1;')]
+    catalog.add(('ticket', 'tickets'), ('Karte', 'Karten'))
+    with second.open('wb') as file:
+        pofile.write_po(file, catalog)
+
+    output = run_command(concat_cmd, [first, second], tmp_path / 'output.po')
+
+    assert output['file'].string == ('Datei', 'Dateien')
+    assert output['ticket'].string == ('Karte', 'Karten')
